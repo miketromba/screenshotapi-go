@@ -5,8 +5,15 @@ import "fmt"
 // APIError is the base error type for all ScreenshotAPI errors.
 type APIError struct {
 	StatusCode int
-	Code       string
-	Message    string
+	// Code is the package's own word for the kind of error, such as "screenshot_failed".
+	Code    string
+	Message string
+	// APICode is the API's code, such as "SCREENSHOT_FAILED". It is empty if the answer has none.
+	APICode string
+	// Fix says what to do about it, in a sentence. It is empty if the answer doesn't say.
+	Fix string
+	// Retryable is true if the API says that the same call may work later without a change.
+	Retryable bool
 }
 
 func (e *APIError) Error() string {

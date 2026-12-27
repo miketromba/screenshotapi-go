@@ -71,14 +71,12 @@ result, err := client.Screenshot(ctx, screenshotapi.ScreenshotOptions{
 	Type:                screenshotapi.WebP,
 	Quality:             85,
 	ColorScheme:         screenshotapi.Dark,
-	WaitUntil:           screenshotapi.NetworkIdle2,
 	WaitForSelector:     "#app-ready",
 	Delay:               250,
 	BlockAds:            true,
 	RemoveCookieBanners: true,
 	CSSInject:           ".newsletter-modal { display: none !important; }",
 	JSInject:            "document.body.dataset.capture = 'true'",
-	StealthMode:         true,
 	DevicePixelRatio:    2,
 	Timezone:            "America/New_York",
 	Locale:              "en-US",
@@ -99,6 +97,8 @@ if err != nil {
 fmt.Println(result.ContentType)
 fmt.Println(result.Metadata.ScreenshotID)
 ```
+
+Left alone, we judge for ourselves when a page has settled. If a page needs more, name an element to wait for with `WaitForSelector`, or add a `Delay` in milliseconds. `WaitUntil` is there for older calls. `StealthMode` is still accepted for them too, but does nothing.
 
 Render raw HTML with a POST request by setting `HTML`:
 
@@ -137,7 +137,7 @@ if err != nil {
 	case errors.As(err, &keyErr):
 		// 403: API key revoked or invalid.
 	case errors.As(err, &failedErr):
-		// 500: Screenshot capture failed server-side.
+		fmt.Printf("Screenshot failed: %s\n%s\n", failedErr.Message, failedErr.Fix)
 	default:
 		// Network errors, validation errors, or other API responses.
 	}
@@ -146,17 +146,26 @@ if err != nil {
 _ = result
 ```
 
+Beside what they always had, the errors carry what the API's answer says: `APICode` is its own code, `Fix` says what to do about it, and `Retryable` is true if the same call may work later without a change. The first two are empty when the answer doesn't say it.
+
+There are two codes: `Code` is the package's own word for the kind of error, such as `screenshot_failed`, and `APICode` is the API's, such as `SCREENSHOT_FAILED`.
+
+A screenshot can take us up to 90 seconds, so the client waits 120 unless you set `WithTimeout`. If your platform stops your code sooner, set `WithTimeout` below its limit, so that you still get the error.
+
+Over HTTP/2, which our API speaks, a call is never sent again once we may have started on it. Over HTTP/1.1, Go may send it again if a reused connection breaks before an answer. If a call runs out of time or its connection breaks, the screenshot may still have been taken and counted.
+
 When contacting support, include `result.Metadata.ScreenshotID` if a request reached the API.
 
 ## Client Configuration
 
 ```go
 client := screenshotapi.NewClient(apiKey,
-	screenshotapi.WithTimeout(30*time.Second),
+	screenshotapi.WithTimeout(120*time.Second),
 	screenshotapi.WithBaseURL("https://screenshotapi.to"),
-	screenshotapi.WithHTTPClient(&http.Client{Timeout: 30 * time.Second}),
 )
 ```
+
+To bring an `http.Client` of your own, use `WithHTTPClient(&http.Client{Timeout: 120 * time.Second})`. It keeps its own timeout.
 
 `WithBaseURL` is mainly for proxies, private gateways, and tests. The default is `https://screenshotapi.to`.
 

@@ -69,7 +69,7 @@ func ExampleClient_Screenshot_advancedOptions() {
 		Type:                screenshotapi.WebP,
 		Quality:             85,
 		ColorScheme:         screenshotapi.Dark,
-		WaitUntil:           screenshotapi.NetworkIdle2,
+		WaitForSelector:     "#main",
 		BlockAds:            true,
 		RemoveCookieBanners: true,
 		DevicePixelRatio:    2,

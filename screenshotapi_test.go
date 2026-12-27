@@ -4,12 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const testAPIKey = "sk_test_abc123"
@@ -393,5 +397,144 @@ func TestScreenshotTypedErrors(t *testing.T) {
 			}
 			tt.assert(t, err)
 		})
+	}
+}
+
+func TestErrorsCarryWhatTheAnswerSays(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		body   string
+		want   APIError
+	}{
+		{
+			name:   "a page that could not be taken",
+			status: 500,
+			body:   `{"error":"Screenshot failed","code":"SCREENSHOT_FAILED","reason":"words_missing","message":"The page never showed \"In stock\".","fix":"Check that the address is right.","retryable":false}`,
+			want:   APIError{Code: "screenshot_failed", Message: `The page never showed "In stock".`, APICode: "SCREENSHOT_FAILED", Fix: "Check that the address is right."},
+		},
+		{
+			name:   "too many at once",
+			status: 429,
+			body:   `{"error":"Too many at once","code":"TOO_MANY_AT_ONCE","message":"This account already has 20 screenshots being taken.","fix":"Wait for some of them to finish.","retryable":true,"retryAfterSeconds":5}`,
+			want:   APIError{Code: "unknown_error", Message: "Too many at once", APICode: "TOO_MANY_AT_ONCE", Fix: "Wait for some of them to finish.", Retryable: true},
+		},
+		{
+			name:   "no screenshots left, which has no code",
+			status: 402,
+			body:   `{"error":"Insufficient quota","message":"None left.","creditBalance":0}`,
+			want:   APIError{Code: "insufficient_credits", Message: "Insufficient quota"},
+		},
+		{
+			name:   "no key, which has no code",
+			status: 401,
+			body:   `{"error":"API key required"}`,
+			want:   APIError{Code: "authentication_error", Message: "API key required"},
+		},
+		{
+			name:   "fields of another kind than we send",
+			status: 403,
+			body:   `{"error":"No","code":7,"fix":null,"retryable":"yes"}`,
+			want:   APIError{Code: "invalid_api_key", Message: "No"},
+		},
+		{
+			name:   "no JSON",
+			status: 502,
+			body:   "Bad Gateway",
+			want:   APIError{Code: "unknown_error", Message: "HTTP 502: Bad Gateway"},
+		},
+		{
+			name:   "JSON, but no object",
+			status: 502,
+			body:   "[]",
+			want:   APIError{Code: "unknown_error", Message: "HTTP 502: []"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tt.status)
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer server.Close()
+
+			_, err := NewClient(testAPIKey, WithBaseURL(server.URL)).Screenshot(context.Background(), ScreenshotOptions{
+				URL: "https://example.com",
+			})
+
+			var got APIError
+			switch e := err.(type) {
+			case *AuthenticationError:
+				got = e.APIError
+			case *InsufficientCreditsError:
+				got = e.APIError
+			case *InvalidAPIKeyError:
+				got = e.APIError
+			case *ScreenshotFailedError:
+				got = e.APIError
+			case *APIError:
+				got = *e
+			default:
+				t.Fatalf("error = %T, want one of the package's", err)
+			}
+			tt.want.StatusCode = tt.status
+			if got != tt.want {
+				t.Fatalf("error = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestWaits120SecondsUnlessAWaitIsSet(t *testing.T) {
+	if got := NewClient(testAPIKey).httpClient.Timeout; got != 120*time.Second {
+		t.Fatalf("timeout = %s, want 2m0s", got)
+	}
+	if got := NewClient(testAPIKey, WithTimeout(5*time.Second)).httpClient.Timeout; got != 5*time.Second {
+		t.Fatalf("timeout = %s, want 5s", got)
+	}
+	own := &http.Client{Timeout: 7 * time.Second}
+	if got := NewClient(testAPIKey, WithHTTPClient(own)).httpClient; got != own || got.Timeout != 7*time.Second {
+		t.Fatalf("timeout = %s, want the 7s of the client that was given", got.Timeout)
+	}
+}
+
+func TestManyCallsAtOnceShareAConnection(t *testing.T) {
+	var connections, requests atomic.Int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		time.Sleep(50 * time.Millisecond)
+		_, _ = w.Write([]byte("fake"))
+	}))
+	server.EnableHTTP2 = true
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			connections.Add(1)
+		}
+	}
+	server.StartTLS()
+	defer server.Close()
+
+	client := NewClient(testAPIKey, WithBaseURL(server.URL), WithHTTPClient(server.Client()))
+	take := func() {
+		if _, err := client.Screenshot(context.Background(), ScreenshotOptions{URL: "https://example.com"}); err != nil {
+			t.Error(err)
+		}
+	}
+	take()
+	var running sync.WaitGroup
+	for i := 0; i < 100; i++ {
+		running.Add(1)
+		go func() {
+			defer running.Done()
+			take()
+		}()
+	}
+	running.Wait()
+	if got := connections.Load(); got > 5 {
+		t.Errorf("connections = %d, want a few at most", got)
+	}
+	if got := requests.Load(); got != 101 {
+		t.Errorf("requests = %d, want one for each of 101 calls", got)
 	}
 }

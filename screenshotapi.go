@@ -16,7 +16,10 @@ import (
 )
 
 const DefaultBaseURL = "https://screenshotapi.to"
-const DefaultTimeout = 60 * time.Second
+
+// DefaultTimeout is how long a call waits for its answer. A picture can take us 90 seconds, so by then the
+// answer is there, whatever it is.
+const DefaultTimeout = 120 * time.Second
 
 type ImageType string
 
@@ -389,6 +392,9 @@ func parseErrorResponse(resp *http.Response) error {
 		}
 	}
 
+	apiErr := APIError{StatusCode: resp.StatusCode}
+	apiErr.APICode, apiErr.Fix, apiErr.Retryable = errorDetails(body)
+
 	msg := errResp.Error
 	if msg == "" {
 		msg = errResp.Message
@@ -397,9 +403,12 @@ func parseErrorResponse(resp *http.Response) error {
 		msg = resp.Status
 	}
 
+	apiErr.Message = msg
+
 	switch resp.StatusCode {
 	case 401:
-		return &AuthenticationError{APIError{StatusCode: 401, Code: "authentication_error", Message: msg}}
+		apiErr.Code = "authentication_error"
+		return &AuthenticationError{apiErr}
 	case 402:
 		balance := 0
 		if errResp.CreditBalance != nil {
@@ -407,12 +416,11 @@ func parseErrorResponse(resp *http.Response) error {
 		} else if errResp.Balance != nil {
 			balance = *errResp.Balance
 		}
-		return &InsufficientCreditsError{
-			APIError: APIError{StatusCode: 402, Code: "insufficient_credits", Message: msg},
-			Balance:  balance,
-		}
+		apiErr.Code = "insufficient_credits"
+		return &InsufficientCreditsError{APIError: apiErr, Balance: balance}
 	case 403:
-		return &InvalidAPIKeyError{APIError{StatusCode: 403, Code: "invalid_api_key", Message: msg}}
+		apiErr.Code = "invalid_api_key"
+		return &InvalidAPIKeyError{apiErr}
 	case 500:
 		detail := errResp.Message
 		if detail == "" {
@@ -421,8 +429,24 @@ func parseErrorResponse(resp *http.Response) error {
 		if detail == "" {
 			detail = "Screenshot failed"
 		}
-		return &ScreenshotFailedError{APIError{StatusCode: 500, Code: "screenshot_failed", Message: detail}}
+		apiErr.Code = "screenshot_failed"
+		apiErr.Message = detail
+		return &ScreenshotFailedError{apiErr}
 	default:
-		return &APIError{StatusCode: resp.StatusCode, Code: "unknown_error", Message: msg}
+		apiErr.Code = "unknown_error"
+		return &apiErr
 	}
+}
+
+// errorDetails reads what an answer says beside its message. Each field is read by itself, so that one of
+// another kind than we expect stays empty and takes nothing else with it.
+func errorDetails(body []byte) (apiCode, fix string, retryable bool) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
+		return "", "", false
+	}
+	_ = json.Unmarshal(fields["code"], &apiCode)
+	_ = json.Unmarshal(fields["fix"], &fix)
+	_ = json.Unmarshal(fields["retryable"], &retryable)
+	return apiCode, fix, retryable
 }
